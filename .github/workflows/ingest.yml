@@ -1,0 +1,62 @@
+name: Copy posts from claude/* branches into main
+
+# Fallback for runs that may only push to their own claude/... branch:
+# new or changed files under posts/ are copied onto main, then the Pages
+# build is started on main.
+
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['posts/**']
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Copy new posts onto main
+        env:
+          SRC: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$SRC"
+          if base=$(git merge-base origin/main "$SRC" 2>/dev/null); then
+            files=$(git diff --name-only --diff-filter=AM "$base" "$SRC" -- 'posts/*.md')
+          else
+            files=$(git ls-tree -r --name-only "$SRC" -- posts/ | grep '\.md$' || true)
+          fi
+          if [ -z "$files" ]; then
+            echo "No new posts to copy."
+            exit 0
+          fi
+          echo "$files"
+          echo "$files" | xargs git checkout "$SRC" --
+          python3 scripts/build.py --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add posts/
+          if git diff --cached --quiet; then
+            echo "Posts already on main."
+            exit 0
+          fi
+          git commit -m "Add posts from ${GITHUB_REF_NAME}"
+          pushed=no
+          for i in 1 2 3 4; do
+            if git push origin HEAD:main; then pushed=yes; break; fi
+            sleep $((i * 5))
+            git pull --rebase origin main
+          done
+          [ "$pushed" = yes ] || { echo "Could not push to main"; exit 1; }
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/pages.yml/dispatches" -f ref=main
